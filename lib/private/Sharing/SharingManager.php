@@ -11,6 +11,7 @@ namespace OC\Sharing;
 
 use Exception;
 use NCU\Sharing\Exception\ShareInvalidException;
+use NCU\Sharing\Exception\ShareNotFoundException;
 use NCU\Sharing\Exception\ShareOperationForbiddenException;
 use NCU\Sharing\ISharingBackend;
 use NCU\Sharing\ISharingManager;
@@ -39,6 +40,13 @@ use OCP\IUser;
 use OCP\IUserManager;
 use OCP\L10N\IFactory;
 use OCP\Security\ISecureRandom;
+use OCP\Share\Events\AfterShareModifiedEvent;
+use OCP\Share\Events\ShareAcceptedEvent;
+use OCP\Share\Events\ShareCreatedEvent;
+use OCP\Share\Events\ShareDeletedEvent;
+use OCP\Share\Events\ShareDeletedFromSelfEvent;
+use OCP\Share\Events\ShareMovedEvent;
+use OCP\Share\IManager;
 use OCP\Snowflake\ISnowflakeGenerator;
 use OCP\User\Events\BeforeUserDeletedEvent;
 use Psr\Clock\ClockInterface;
@@ -53,27 +61,36 @@ use RuntimeException;
 
 /**
  * @psalm-import-type SharingShare from Share
- * @template-implements IEventListener<BeforeUserDeletedEvent>
+ * @template-implements IEventListener<BeforeUserDeletedEvent|AfterShareModifiedEvent|ShareAcceptedEvent|ShareCreatedEvent|ShareDeletedEvent|ShareDeletedFromSelfEvent|ShareMovedEvent>
  */
-final readonly class SharingManager implements ISharingManager, IEventListener {
-	private Randomizer $randomizer;
+final class SharingManager implements ISharingManager, IEventListener {
+	private readonly Randomizer $randomizer;
 
-	private IL10N $l10n;
+	private readonly IL10N $l10n;
 
 	public function __construct(
 		IEventDispatcher $eventDispatcher,
-		private IUserManager $userManager,
-		private IFactory $l10nFactory,
-		private ISnowflakeGenerator $snowflakeGenerator,
-		private IDBConnection $dbConnection,
-		private ISharingRegistry $registry,
-		private ISharingBackend $backend,
-		private ClockInterface $clock,
+		private readonly IUserManager $userManager,
+		private readonly IFactory $l10nFactory,
+		private readonly ISnowflakeGenerator $snowflakeGenerator,
+		private readonly IDBConnection $dbConnection,
+		private readonly ISharingRegistry $registry,
+		private readonly IManager $legacyManager,
+		private readonly ISharingBackend $backend,
+		private readonly ClockInterface $clock,
 	) {
 		$this->randomizer = new Randomizer();
 		$this->l10n = $l10nFactory->get('sharing');
 
 		$eventDispatcher->addServiceListener(BeforeUserDeletedEvent::class, self::class);
+		$eventDispatcher->addServiceListener(AfterShareModifiedEvent::class, self::class);
+		$eventDispatcher->addServiceListener(ShareAcceptedEvent::class, self::class);
+		$eventDispatcher->addServiceListener(ShareCreatedEvent::class, self::class);
+		$eventDispatcher->addServiceListener(ShareDeletedEvent::class, self::class);
+		$eventDispatcher->addServiceListener(ShareDeletedFromSelfEvent::class, self::class);
+		$eventDispatcher->addServiceListener(ShareMovedEvent::class, self::class);
+
+		$this->currentlyUpdatingLegacyShares = [];
 	}
 
 	#[\Override]
@@ -603,21 +620,123 @@ final readonly class SharingManager implements ISharingManager, IEventListener {
 	public function getShares(ShareAccessContext $accessContext, ?string $filterSourceTypeClass, ?string $filterSourceTypeValue, ?string $lastShareID, ?int $limit): array {
 		$this->assertInTransaction();
 
+		if (($currentUser = $accessContext->currentUser) instanceof IUser) {
+			$this->importSharesFromLegacyBackend($currentUser);
+		}
+
 		return $this->backend->getShares($accessContext, $filterSourceTypeClass, $filterSourceTypeValue, $lastShareID, $limit);
 	}
 
 	#[\Override]
-	public function handle(Event $event): void {
-		$shareUser = new ShareUser($event->getUser()->getUID(), null);
+	public function importSharesFromLegacyBackend(IUser $user): array {
+		$this->assertInTransaction();
 
+		$shareIds = [];
+
+		$legacyBackend = $this->registry->getLegacyBackend();
+		if ($legacyBackend instanceof ISharingLegacyBackend) {
+			foreach ($legacyBackend->getUnmappedShares($user) as $unmappedShare) {
+				$this->updateShare($unmappedShare);
+				$shareIds[] = $unmappedShare->id;
+			}
+		}
+
+		return $shareIds;
+	}
+
+	#[\Override]
+	public function exportShareToLegacyBackend(string $id): void {
+		$this->assertInTransaction();
+
+		$share = $this->getShare(new ShareAccessContext(overrideChecks: true), $id);
+
+		$this->updateShareInLegacyBackend($share);
+	}
+
+	#[\Override]
+	public function handle(Event $event): void {
+		if ($event instanceof BeforeUserDeletedEvent) {
+			$shareUser = new ShareUser($event->getUser()->getUID(), null);
+
+			try {
+				$this->dbConnection->beginTransaction();
+				$this->onOwnerDeleted(new ShareAccessContext(overrideChecks: true), $shareUser);
+				$this->onInitiatorDeleted(new ShareAccessContext(overrideChecks: true), $shareUser);
+				$this->dbConnection->commit();
+			} catch (Exception $exception) {
+				$this->dbConnection->rollBack();
+				throw $exception;
+			}
+
+			return;
+		}
+
+		$legacyShare = $event->getShare();
+		$legacyBackend = $this->registry->getLegacyBackend();
+		if (!$legacyBackend instanceof ISharingLegacyBackend) {
+			return;
+		}
+
+		$ids = [];
 		try {
 			$this->dbConnection->beginTransaction();
-			$this->onOwnerDeleted(new ShareAccessContext(overrideChecks: true), $shareUser);
-			$this->onInitiatorDeleted(new ShareAccessContext(overrideChecks: true), $shareUser);
+			try {
+				$share = $legacyBackend->getShareByLegacyProviderAndId($legacyShare->getProviderId(), $legacyShare->getId());
+				if (!isset($this->currentlyUpdatingLegacyShares[$share->id])) {
+					$this->updateShare($share);
+					$ids[] = $share->id;
+				}
+			} catch (ShareNotFoundException) {
+				// TODO: Support federation
+				$owner = $this->userManager->get($legacyShare->getShareOwner());
+				if ($owner instanceof IUser) {
+					$ids = array_merge($ids, $this->importSharesFromLegacyBackend($owner));
+				}
+			}
+
 			$this->dbConnection->commit();
 		} catch (Exception $exception) {
 			$this->dbConnection->rollBack();
 			throw $exception;
+		}
+
+		// TODO: Only run in behat tests
+		return;
+		foreach ($ids as $id) {
+			try {
+				$this->dbConnection->beginTransaction();
+
+				$legacyIds = $legacyBackend->getLegacyFullIds($id);
+				$legacySharesBefore = array_map(fn (string $legacyId): IShare => $this->legacyManager->getShareById($legacyId), $legacyIds);
+
+				$this->exportShareToLegacyBackend($id);
+
+				$legacySharesAfter = array_map(fn (string $legacyId): IShare => $this->legacyManager->getShareById($legacyId), $legacyIds);
+
+				for ($i = 0, $iMax = count($legacyIds); $i < $iMax; ++$i) {
+					$legacyShareBefore = $legacySharesBefore[$i];
+					$legacyShareAfter = $legacySharesAfter[$i];
+
+					$comparisons = [
+						'id' => static fn (IShare $share): mixed => $share->getId(),
+						'full_id' => static fn (IShare $share): mixed => $share->getFullId(),
+						// TODO
+					];
+
+					foreach ($comparisons as $field => $getter) {
+						$valueBefore = $getter($legacyShareBefore);
+						$valueAfter = $getter($legacyShareAfter);
+						if ($valueBefore !== $valueAfter) {
+							throw new RuntimeException('Values for ' . $field . ' do not match:\\nBefore: ' . var_export($valueBefore, true) . '\\nAfter: ' . var_export($valueAfter, true));
+						}
+					}
+				}
+
+				$this->dbConnection->rollBack();
+			} catch (Exception $exception) {
+				$this->dbConnection->rollBack();
+				throw $exception;
+			}
 		}
 	}
 
@@ -788,29 +907,61 @@ final readonly class SharingManager implements ISharingManager, IEventListener {
 				}
 			}
 
-			$legacyBackend = $this->registry->getLegacyBackend();
-			if ($legacyBackend instanceof ISharingLegacyBackend) {
-				$compatibleSourceTypes = array_fill_keys($legacyBackend->getCompatibleSourceTypes(), true);
-				foreach ($share->sources as $source) {
-					if (!isset($compatibleSourceTypes[$source->class])) {
-						throw new RuntimeException('The legacy backend ' . $legacyBackend::class . ' does not support this source type: ' . $source->class);
-					}
-				}
-
-				$compatibleRecipientTypes = array_fill_keys($legacyBackend->getCompatibleRecipientTypes(), true);
-				foreach ($share->recipients as $recipient) {
-					if (!isset($compatibleRecipientTypes[$recipient->class])) {
-						throw new RuntimeException('The legacy backend ' . $legacyBackend::class . ' does not support this recipient type: ' . $recipient->class);
-					}
-				}
-
-				$legacyBackend->updateShare($share);
-			}
+			$this->currentlyUpdatingLegacyShares[$share->id] = true;
+			$this->updateShareInLegacyBackend($share);
+			unset($this->currentlyUpdatingLegacyShares[$share->id]);
 
 			$shares[] = $share;
 		}
 
 		return $shares;
+	}
+
+	private function updateShareInLegacyBackend(Share $share): void {
+		$legacyBackend = $this->registry->getLegacyBackend();
+		if ($legacyBackend instanceof ISharingLegacyBackend) {
+			$compatibleSourceTypes = array_fill_keys($legacyBackend->getCompatibleSourceTypes(), true);
+			foreach ($share->sources as $source) {
+				if (!isset($compatibleSourceTypes[$source->class])) {
+					throw new RuntimeException('The legacy backend ' . $legacyBackend::class . ' does not support this source type: ' . $source->class);
+				}
+			}
+
+			$compatibleRecipientTypes = array_fill_keys($legacyBackend->getCompatibleRecipientTypes(), true);
+			foreach ($share->recipients as $recipient) {
+				if (!isset($compatibleRecipientTypes[$recipient->class])) {
+					throw new RuntimeException('The legacy backend ' . $legacyBackend::class . ' does not support this recipient type: ' . $recipient->class);
+				}
+			}
+
+			$legacyBackend->updateShare($share);
+		}
+	}
+
+	private function updateShare(Share $share): void {
+		// To avoid diffing the shares, we just delete and create it.
+		try {
+			$this->backend->deleteShare($share->id);
+		} catch (ShareNotFoundException) {
+		}
+
+		$this->backend->createShare($share->id, $share->owner, $share->lastUpdated);
+		$this->backend->updateShareState($share->id, $share->state);
+		foreach ($share->sources as $source) {
+			$this->backend->addShareSource($share->id, $source);
+		}
+
+		foreach ($share->recipients as $recipient) {
+			$this->backend->addShareRecipient($share->id, $recipient);
+		}
+
+		foreach ($share->properties as $property) {
+			$this->backend->createShareProperty($share->id, $property);
+		}
+
+		foreach ($share->permissions as $permission) {
+			$this->backend->createSharePermission($share->id, $permission);
+		}
 	}
 
 	/**
