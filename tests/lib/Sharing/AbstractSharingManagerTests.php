@@ -3019,6 +3019,9 @@ abstract class AbstractSharingManagerTests extends TestCase {
 		unset($share['last_updated']);
 		$this->assertIsList($share['recipients']);
 		$this->assertCount(2, $share['recipients']);
+		// The order in which recipients are returned by the database is not guaranteed,
+		// so sort them to make assertions on specific indexes reliable.
+		usort($share['recipients'], fn (array $a, array $b): int => $a['value'] <=> $b['value']);
 		$this->assertEquals([
 			'class' => TestShareRecipientType1::class,
 			'value' => 'recipient1',
