@@ -13,6 +13,7 @@ use OC\Memcache\WithLocalCache;
 use OCP\Config\IUserConfig;
 use OCP\DB\QueryBuilder\IQueryBuilder;
 use OCP\EventDispatcher\IEventDispatcher;
+use OCP\Federation\ICloudIdManager;
 use OCP\HintException;
 use OCP\ICache;
 use OCP\ICacheFactory;
@@ -82,6 +83,7 @@ class Manager extends PublicEmitter implements IUserManager {
 		ICacheFactory $cacheFactory,
 		private IEventDispatcher $eventDispatcher,
 		private LoggerInterface $logger,
+		private ICloudIdManager $cloudIdManager,
 	) {
 		$this->cache = new WithLocalCache($cacheFactory->createDistributed('user_backend_map'));
 		$this->listen('\OC\User', 'postDelete', function (IUser $user): void {
@@ -882,5 +884,17 @@ class Manager extends PublicEmitter implements IUserManager {
 	#[\Override]
 	public function getAvatarUrlDark(string $userId, int $size): string {
 		return ($this->urlGenerator ??= Server::get(IURLGenerator::class))->linkToRouteAbsolute('core.avatar.getAvatarDark', ['userId' => $userId, 'size' => $size]);
+	}
+
+	#[\Override]
+	public function getDisplayUser(string $federatedUserId): ?IUser {
+		try {
+			$cloudId = $this->cloudIdManager->resolveCloudId($federatedUserId);
+		} catch (\InvalidArgumentException $e) {
+			$this->logger->debug($federatedUserId . ' is not a valid cloud id', ['exception' => $e]);
+			return null;
+		}
+
+		return new LazyUser($federatedUserId, $this, $cloudId->getDisplayId());
 	}
 }
